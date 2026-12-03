@@ -1,45 +1,41 @@
-// news-image-20261203 r5 — "THE DAY'S WIRE" (Node 22, stdlib only).
-// The poster is entry.png beside this file. This program copies it to the
-// output directory (MAKEFUN_OUTPUT_DIR, or /output) as entry.png, then
-// reports any gate limit it is past (size, pixel size, or not a PNG/JPEG).
-// Run locally:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// news-image-20261203 r6 — "THE DAY'S WIRE, ILLUSTRATED" (Node 22, stdlib only).
+// The poster is entry.png beside this file; the program copies it to the output
+// dir. The gate takes a whole PNG or JPEG of at most 1 MiB and 1024x1024 px,
+// and the judge sees exactly the bytes copied.
+//
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { closeSync, copyFileSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
+import { copyFileSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const SRC = new URL('./entry.png', import.meta.url);
-const DEST = join(OUT_DIR, 'entry.png');
+const src = new URL('./entry.png', import.meta.url);
+const dst = join(process.env.MAKEFUN_OUTPUT_DIR ?? '/output', 'entry.png');
+copyFileSync(src, dst);
 
-mkdirSync(OUT_DIR, { recursive: true });
-copyFileSync(SRC, DEST);
-
-// Write-then-verify: re-read the copy and compare it byte-for-byte with the
-// source, so a truncated or corrupted copy fails loudly instead of silently.
-const srcBytes = readFileSync(SRC);
-const dstBytes = readFileSync(DEST);
-if (!srcBytes.equals(dstBytes)) {
-  console.error(`main.ts: verify failed — ${DEST} differs from entry.png (${srcBytes.length} vs ${dstBytes.length} bytes)`);
-  process.exit(1);
+// Write-then-verify: the copied output must be byte-for-byte the source.
+// If it is not, the run is wrong and must fail loudly instead of passing a
+// different image to the gate.
+const want = readFileSync(src);
+const got = readFileSync(dst);
+if (!want.equals(got)) {
+  throw new Error(`main.ts: copied entry.png does not match the source (${got.length} bytes vs ${want.length})`);
 }
 
-// Gate limits (from the kit's gate): at most 1 MiB, at most 1024x1024 px,
-// PNG or JPEG by magic bytes. The gate itself refuses a picture past them;
-// this only prints the problems so a local run shows them before submitting.
-for (const line of gateProblems(SRC, { maxBytes: 1048576, maxWidth: 1024, maxHeight: 1024 })) {
+// The gate's limits. This only names refusals on stderr; the gate itself
+// refuses a picture past them. A local run shows them before you submit.
+for (const line of gateRefusals(src, { maxBytes: 1048576, maxWidth: 1024, maxHeight: 1024 })) {
   console.error(line);
 }
 
-// ---- gate check helpers ----
-
-/** One line per gate limit the picture at `file` is past; none when within them. */
-function gateProblems(file: URL, limits: { maxBytes: number; maxWidth: number; maxHeight: number }): string[] {
+/** Each gate limit the picture at `file` is past, one line each, or none. */
+function gateRefusals(file: URL, limits: { maxBytes: number; maxWidth: number; maxHeight: number }): string[] {
   const fd = openSync(file, 'r');
-  let byteCount: number;
+  let bytes: number;
   let head: Buffer;
   try {
-    byteCount = fstatSync(fd).size;
-    head = Buffer.alloc(Math.min(byteCount, 4 * 1024 * 1024));
+    bytes = fstatSync(fd).size;
+    head = Buffer.alloc(Math.min(bytes, 4 * 1024 * 1024));
     head = head.subarray(0, readSync(fd, head, 0, head.length, 0));
   } finally {
     closeSync(fd);
@@ -47,26 +43,27 @@ function gateProblems(file: URL, limits: { maxBytes: number; maxWidth: number; m
   const name = file.pathname.slice(file.pathname.lastIndexOf('/') + 1);
   const size = pictureSize(head);
   const found: string[] = [];
-  const n = (v: number): string => v.toLocaleString('en-US');
-  if (byteCount > limits.maxBytes) found.push(`picture cap: ${name} is ${n(byteCount)} bytes (max ${n(limits.maxBytes)})`);
-  if (size === null) found.push(`picture: ${name} is neither a PNG nor a JPEG whose size can be read`);
-  else if (size.width > limits.maxWidth || size.height > limits.maxHeight) found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (max ${limits.maxWidth}x${limits.maxHeight})`);
-  else if (size.width < 1 || size.height < 1) found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (min 1x1)`);
+  if (bytes > limits.maxBytes) {
+    found.push(`picture cap: ${name} is ${bytes.toLocaleString('en-US')} bytes (max ${limits.maxBytes.toLocaleString('en-US')})`);
+  }
+  if (size === null) {
+    found.push(`picture: ${name} is neither a PNG nor a JPEG whose size can be read`);
+  } else if (size.width > limits.maxWidth || size.height > limits.maxHeight) {
+    found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (max ${limits.maxWidth}x${limits.maxHeight})`);
+  }
   if (found.length === 0) return [];
-  const facts = size === null ? `${n(byteCount)} bytes` : `${n(byteCount)} bytes, ${size.width}x${size.height} pixels`;
-  return [`main.ts: copied ${name} (${facts}), but the gate refuses it:`, ...found.map((l) => `  ${l}`)];
+  return [`main.ts: copied ${name} (${bytes.toLocaleString('en-US')} bytes), but the gate refuses it:`, ...found.map((l) => `  ${l}`)];
 }
 
-/** A PNG's or JPEG's width/height in pixels from its first bytes, or null when neither. */
+/** A PNG's or JPEG's width and height from its first bytes, or null. */
 function pictureSize(b: Uint8Array): { width: number; height: number } | null {
   const u16 = (at: number): number => (b[at]! << 8) | b[at + 1]!;
   const u32 = (at: number): number => ((b[at]! << 24) | (b[at + 1]! << 16) | (b[at + 2]! << 8) | b[at + 3]!) >>> 0;
-  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (b.length >= 24 && pngMagic.every((v, i) => b[i] === v) && String.fromCharCode(...b.subarray(12, 16)) === 'IHDR') {
+  const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (b.length >= 24 && pngSig.every((v, i) => b[i] === v) && String.fromCharCode(...b.subarray(12, 16)) === 'IHDR') {
     return { width: u32(16), height: u32(20) };
   }
   if (b.length < 3 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return null;
-  // JPEG: walk segments to the first frame header (SOF0-SOF15 except DHT, JPG, DAC).
   let at = 2;
   while (at + 9 <= b.length && b[at] === 0xff) {
     const m = b[at + 1]!;
