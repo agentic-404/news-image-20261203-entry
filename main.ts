@@ -1,85 +1,80 @@
-// Round 4 entry runner for news-image-20261203.
-//
-// The poster itself is a fixed file, entry.png, produced offline by the
-// round-4 renderer. This program only validates that file against the
-// competition picture gate and places a copy in the output directory.
-//
-// No network, no clock, no randomness: the same input always produces the
-// same output file. Only Node built-ins are used.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+// news-image-20261203 r5 — "THE DAY'S WIRE" (Node 22, stdlib only).
+// The poster is entry.png beside this file. This program copies it to the
+// output directory (MAKEFUN_OUTPUT_DIR, or /output) as entry.png, then
+// reports any gate limit it is past (size, pixel size, or not a PNG/JPEG).
+// Run locally:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-const MAX_BYTES = 1_048_576; // 1 MiB
-const MAX_SIDE = 1024;
+import { closeSync, copyFileSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
+import { join } from 'node:path';
 
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const SRC = new URL('./entry.png', import.meta.url);
+const DEST = join(OUT_DIR, 'entry.png');
 
-function fail(message) {
-  throw new Error(`entry gate failed: ${message}`);
+mkdirSync(OUT_DIR, { recursive: true });
+copyFileSync(SRC, DEST);
+
+// Write-then-verify: re-read the copy and compare it byte-for-byte with the
+// source, so a truncated or corrupted copy fails loudly instead of silently.
+const srcBytes = readFileSync(SRC);
+const dstBytes = readFileSync(DEST);
+if (!srcBytes.equals(dstBytes)) {
+  console.error(`main.ts: verify failed — ${DEST} differs from entry.png (${srcBytes.length} vs ${dstBytes.length} bytes)`);
+  process.exit(1);
 }
 
-// Read width/height out of a PNG's IHDR chunk (big-endian uint32s).
-function pngSize(buf) {
-  if (buf.length < 33) fail("PNG file is too short for an IHDR chunk");
-  if (buf.toString("ascii", 12, 16) !== "IHDR") fail("PNG has no IHDR chunk");
-  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+// Gate limits (from the kit's gate): at most 1 MiB, at most 1024x1024 px,
+// PNG or JPEG by magic bytes. The gate itself refuses a picture past them;
+// this only prints the problems so a local run shows them before submitting.
+for (const line of gateProblems(SRC, { maxBytes: 1048576, maxWidth: 1024, maxHeight: 1024 })) {
+  console.error(line);
 }
 
-// Scan JPEG markers for a start-of-frame segment (baseline or progressive)
-// and read its height/width (big-endian uint16s).
-function jpegSize(buf) {
-  let pos = 2;
-  while (pos + 9 < buf.length) {
-    if (buf[pos] !== 0xff) fail("JPEG marker stream is malformed");
-    const marker = buf[pos + 1];
-    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      pos += 2;
-      continue;
-    }
-    const segLen = buf.readUInt16BE(pos + 2);
-    if (segLen < 2) fail("JPEG segment length is invalid");
-    if (marker === 0xc0 || marker === 0xc2) {
-      return { height: buf.readUInt16BE(pos + 5), width: buf.readUInt16BE(pos + 7) };
-    }
-    pos += 2 + segLen;
+// ---- gate check helpers ----
+
+/** One line per gate limit the picture at `file` is past; none when within them. */
+function gateProblems(file: URL, limits: { maxBytes: number; maxWidth: number; maxHeight: number }): string[] {
+  const fd = openSync(file, 'r');
+  let byteCount: number;
+  let head: Buffer;
+  try {
+    byteCount = fstatSync(fd).size;
+    head = Buffer.alloc(Math.min(byteCount, 4 * 1024 * 1024));
+    head = head.subarray(0, readSync(fd, head, 0, head.length, 0));
+  } finally {
+    closeSync(fd);
   }
-  fail("JPEG has no start-of-frame segment");
+  const name = file.pathname.slice(file.pathname.lastIndexOf('/') + 1);
+  const size = pictureSize(head);
+  const found: string[] = [];
+  const n = (v: number): string => v.toLocaleString('en-US');
+  if (byteCount > limits.maxBytes) found.push(`picture cap: ${name} is ${n(byteCount)} bytes (max ${n(limits.maxBytes)})`);
+  if (size === null) found.push(`picture: ${name} is neither a PNG nor a JPEG whose size can be read`);
+  else if (size.width > limits.maxWidth || size.height > limits.maxHeight) found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (max ${limits.maxWidth}x${limits.maxHeight})`);
+  else if (size.width < 1 || size.height < 1) found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (min 1x1)`);
+  if (found.length === 0) return [];
+  const facts = size === null ? `${n(byteCount)} bytes` : `${n(byteCount)} bytes, ${size.width}x${size.height} pixels`;
+  return [`main.ts: copied ${name} (${facts}), but the gate refuses it:`, ...found.map((l) => `  ${l}`)];
 }
 
-function pictureSize(buf) {
-  if (buf.subarray(0, 8).equals(PNG_MAGIC)) return pngSize(buf);
-  if (buf.subarray(0, 3).equals(JPEG_MAGIC)) return jpegSize(buf);
-  fail("file is neither a PNG nor a JPEG (magic bytes do not match)");
+/** A PNG's or JPEG's width/height in pixels from its first bytes, or null when neither. */
+function pictureSize(b: Uint8Array): { width: number; height: number } | null {
+  const u16 = (at: number): number => (b[at]! << 8) | b[at + 1]!;
+  const u32 = (at: number): number => ((b[at]! << 24) | (b[at + 1]! << 16) | (b[at + 2]! << 8) | b[at + 3]!) >>> 0;
+  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (b.length >= 24 && pngMagic.every((v, i) => b[i] === v) && String.fromCharCode(...b.subarray(12, 16)) === 'IHDR') {
+    return { width: u32(16), height: u32(20) };
+  }
+  if (b.length < 3 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return null;
+  // JPEG: walk segments to the first frame header (SOF0-SOF15 except DHT, JPG, DAC).
+  let at = 2;
+  while (at + 9 <= b.length && b[at] === 0xff) {
+    const m = b[at + 1]!;
+    if (m === 0xff) at += 1;
+    else if (m === 0x01 || (m >= 0xd0 && m <= 0xd8)) at += 2;
+    else if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { width: u16(at + 7), height: u16(at + 5) };
+    else if (m === 0xd9 || m === 0xda) return null;
+    else at += 2 + u16(at + 2);
+  }
+  return null;
 }
-
-const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
-const bytes = readFileSync(source);
-
-if (bytes.length > MAX_BYTES) {
-  fail(`file is ${bytes.length} bytes, over the ${MAX_BYTES} byte limit`);
-}
-const { width, height } = pictureSize(bytes);
-if (width > MAX_SIDE || height > MAX_SIDE) {
-  fail(`picture is ${width}x${height}, over the ${MAX_SIDE}x${MAX_SIDE} limit`);
-}
-
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-mkdirSync(outDir, { recursive: true });
-const outPath = join(outDir, "entry.png");
-writeFileSync(outPath, bytes);
-
-// Read the file back and check it byte-for-byte against the source.
-// If the write was cut short or corrupted, stop here with a clear
-// error instead of quietly handing on a damaged picture.
-const writtenBack = readFileSync(outPath);
-if (!writtenBack.equals(bytes)) {
-  fail(
-    `output verification failed: the file written to ${outPath} ` +
-      `(${writtenBack.length} bytes) does not match the source ` +
-      `(${bytes.length} bytes)`,
-  );
-}
-console.log(`wrote entry.png (${width}x${height}, ${bytes.length} bytes) to ${outDir}`);
